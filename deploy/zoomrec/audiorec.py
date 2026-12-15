@@ -332,7 +332,7 @@ def _click_firefox_sso_if_needed(counters=None):
             is_2fa = False
             is_pw_or_stay = False
             btn_y = 406
-            is_choose_pw = False
+            second_opt_y = None
             is_verify_identity = False
             has_red_error = False
             try:
@@ -344,8 +344,6 @@ def _click_firefox_sso_if_needed(counters=None):
                         # Dynamisch den blauen Microsoft-Button bei x=616 im Bereich y=380..520 finden
                         blue_ys = [y for y in range(380, 522, 2) if _is_ms_blue(rgb_im.getpixel((616, y)))]
                         if blue_ys:
-                            # Nur zusammenhaengenden Button-Block nehmen (nicht blauen Link-Text)
-                            # Button ist mindestens ~20px hoch
                             blocks = []
                             cur = [blue_ys[0]]
                             for y in blue_ys[1:]:
@@ -359,7 +357,6 @@ def _click_firefox_sso_if_needed(counters=None):
                             if btn_blocks:
                                 best = btn_blocks[-1]
                                 btn_y = (best[0] + best[-1]) // 2
-                                # Passwort-Feld ist von Firefox gelblich vorausgefuellt (255, 252, 200) bei (550, 320)
                                 p_autofill = rgb_im.getpixel((550, 320))
                                 has_pw_autofill = p_autofill[0] > 240 and p_autofill[1] > 235 and p_autofill[2] < 220
                                 if btn_y >= 480 and not has_pw_autofill:
@@ -367,23 +364,25 @@ def _click_firefox_sso_if_needed(counters=None):
                                 else:
                                     is_pw_or_stay = True
 
-                        # 3. Auswahl "Choose a way to sign in" (oben grau Passkey/PIN bei y=305, darunter "[...] Use my password" bei y=376)
+                        # 3. Auswahlmaske mit grauer Passkey-Option oben ('Choose a way to sign in' / 'Verify your identity')
+                        #    Darunter liegt die 2. Option ('Use my password' bei y~376 bzw. 'Use a verification code' bei y~411)
                         if not is_2fa and not is_pw_or_stay:
-                            p_top = rgb_im.getpixel((500, 305))
-                            if 210 <= p_top[0] <= 245 and 210 <= p_top[1] <= 245 and 210 <= p_top[2] <= 245:
-                                dark_top = [
-                                    1 for dy in range(285, 325) for dx in range(335, 375)
-                                    if max(rgb_im.getpixel((dx, dy))) < 100
-                                ]
-                                dark_pw = [
-                                    1 for dy in range(355, 400) for dx in range(335, 375)
-                                    if max(rgb_im.getpixel((dx, dy))) < 100
-                                ]
-                                if len(dark_top) > 150 and len(dark_pw) > 50:
-                                    is_choose_pw = True
+                            grey_ys = [
+                                y for y in range(260, 410, 2)
+                                if all(210 <= c <= 242 for c in rgb_im.getpixel((650, y)))
+                            ]
+                            if grey_ys and (max(grey_ys) - min(grey_ys)) >= 45:
+                                cand_y = max(grey_ys) + 36
+                                if cand_y < 470:
+                                    dark_icon = [
+                                        1 for dy in range(cand_y - 20, cand_y + 20) for dx in range(335, 375)
+                                        if max(rgb_im.getpixel((dx, dy))) < 100
+                                    ]
+                                    if len(dark_icon) > 50:
+                                        second_opt_y = cand_y
 
-                        # 4. Zwischenmaske "Verify your identity" mit grauer Kachel "[123] Use a verification code" bei (507, 391)
-                        if not is_2fa and not is_pw_or_stay and not is_choose_pw:
+                        # 4. Fallback: Einzelkachel "Verify your identity" mit grauem "[123] Use a verification code" bei (507, 391)
+                        if not is_2fa and not is_pw_or_stay and second_opt_y is None:
                             p_tile = rgb_im.getpixel((507, 391))
                             if 190 <= p_tile[0] <= 245 and 190 <= p_tile[1] <= 245 and 190 <= p_tile[2] <= 245:
                                 dark_px = [
@@ -399,13 +398,13 @@ def _click_firefox_sso_if_needed(counters=None):
                 logging.error("Microsoft-Fehlermeldung erkannt (z. B. MFA-Sperre 500121) — breche Login sofort ab!")
                 return "error"
 
-            if is_choose_pw:
-                if counters["choose_pw"] >= 1:
-                    logging.warning("Microsoft SSO: 'Use my password' bereits geklickt — breche ab.")
+            if second_opt_y is not None:
+                if counters["choose_pw"] >= 2:
+                    logging.warning("Microsoft SSO: 2. Auswahloption bereits 2x geklickt — breche ab.")
                     return "error"
                 counters["choose_pw"] += 1
-                logging.info(f"Microsoft SSO: Waehle 'Use my password' ({t})")
-                pyautogui.click(450, 376)
+                logging.info(f"Microsoft SSO: Waehle 2. Option (Passwort / Code) bei y={second_opt_y} ({t})")
+                pyautogui.click(450, second_opt_y)
                 time.sleep(2.0)
                 return True
 
