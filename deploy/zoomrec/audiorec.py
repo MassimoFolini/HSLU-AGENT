@@ -331,6 +331,7 @@ def _click_firefox_sso_if_needed(counters=None):
             snapshot()
             is_2fa = False
             is_pw_or_stay = False
+            is_not_now = False
             btn_y = 406
             second_opt_y = None
             is_verify_identity = False
@@ -359,10 +360,19 @@ def _click_firefox_sso_if_needed(counters=None):
                                 btn_y = (best[0] + best[-1]) // 2
                                 p_autofill = rgb_im.getpixel((550, 320))
                                 has_pw_autofill = p_autofill[0] > 240 and p_autofill[1] > 235 and p_autofill[2] < 220
-                                if btn_y >= 480 and not has_pw_autofill:
-                                    is_2fa = True
-                                else:
-                                    is_pw_or_stay = True
+                                # Nach 2FA: "Let's keep your account secure" -> Link "Not now" bei (370, 413) statt "Next"
+                                if counters["totp"] >= 1 and 435 <= btn_y <= 475 and not has_pw_autofill:
+                                    not_now_px = [
+                                        1 for dy in range(402, 424) for dx in range(335, 410)
+                                        if _is_ms_blue(rgb_im.getpixel((dx, dy)))
+                                    ]
+                                    if len(not_now_px) > 50:
+                                        is_not_now = True
+                                if not is_not_now:
+                                    if btn_y >= 480 and not has_pw_autofill:
+                                        is_2fa = True
+                                    else:
+                                        is_pw_or_stay = True
 
                         # 3. Auswahlmaske mit grauer Passkey-Option oben ('Choose a way to sign in' / 'Verify your identity')
                         #    Darunter liegt die 2. Option ('Use my password' bei y~376 bzw. 'Use a verification code' bei y~411)
@@ -397,6 +407,12 @@ def _click_firefox_sso_if_needed(counters=None):
             if has_red_error:
                 logging.error("Microsoft-Fehlermeldung erkannt (z. B. MFA-Sperre 500121) — breche Login sofort ab!")
                 return "error"
+
+            if is_not_now:
+                logging.info(f"Microsoft SSO: Ueberspringe 'Let's keep your account secure' ('Not now') ({t})")
+                pyautogui.click(370, 413)
+                time.sleep(2.5)
+                return True
 
             if second_opt_y is not None:
                 if counters["choose_pw"] >= 2:
