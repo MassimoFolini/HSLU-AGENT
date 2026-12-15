@@ -119,11 +119,11 @@ def wmctrl_windows():
 
 
 def zoom_state():
-    """True = angemeldet (oder im Meeting), False = Anmeldefenster offen, None = Client aus oder startet noch."""
+    """True = wirklich angemeldet ('Zoom Workplace - Licensed/Basic...'), False = Anmeldefenster offen, None = Client aus / im Gast-Meeting / startet noch."""
     if not zoom_running():
         return None
     titles = [w["title"] for w in wmctrl_windows()]
-    if any(t.startswith("Zoom Workplace - ") or t in ("Meeting", "Zoom Meeting") for t in titles):
+    if any(t.startswith("Zoom Workplace - ") for t in titles):
         return True
     if any(t == "Zoom Workplace" for t in titles):
         return False
@@ -301,13 +301,13 @@ def _has_ms_red_error(rgb_im):
 
 
 def _click_firefox_sso_if_needed(counters=None):
-    """Bestaetigt Microsoft-Login im Firefox: Passwort, 2FA-Code (TOTP) oder 'Angemeldet bleiben?'.
+    """Bestaetigt Microsoft-Login im Firefox: 'Use my password', Passwort, 2FA-Code (TOTP) oder 'Angemeldet bleiben?'.
     Gibt 'error' zurueck bei roter Microsoft-Fehlermeldung (sofortiger Abbruch gegen MFA-Sperre),
     True wenn eine Aktion ausgefuehrt wurde, sonst False."""
     import pyautogui
     pyautogui.FAILSAFE = False
     if counters is None:
-        counters = {"verify_tile": 0, "totp": 0, "pw": 0, "handoff": 0}
+        counters = {"choose_pw": 0, "verify_tile": 0, "totp": 0, "pw": 0, "handoff": 0}
     for w in wmctrl_windows():
         t = w["title"]
         if "Mozilla Firefox" in t and ("Per SSO anmelden" in t or "Sign in with SSO" in t):
@@ -331,6 +331,7 @@ def _click_firefox_sso_if_needed(counters=None):
             snapshot()
             is_2fa = False
             is_pw_or_stay = False
+            is_choose_pw = False
             is_verify_identity = False
             has_red_error = False
             try:
@@ -347,8 +348,23 @@ def _click_firefox_sso_if_needed(counters=None):
                         rgb_pw = rgb_im.getpixel((616, 406))
                         is_pw_or_stay = _is_ms_blue(rgb_pw)
 
-                        # 3. Zwischenmaske "Verify your identity" mit grauer Kachel "[123] Use a verification code" bei (507, 391)
+                        # 3. Auswahl "Choose a way to sign in" (oben grau Passkey/PIN bei y=305, darunter "[...] Use my password" bei y=376)
                         if not is_2fa and not is_pw_or_stay:
+                            p_top = rgb_im.getpixel((500, 305))
+                            if 210 <= p_top[0] <= 245 and 210 <= p_top[1] <= 245 and 210 <= p_top[2] <= 245:
+                                dark_top = [
+                                    1 for dy in range(285, 325) for dx in range(335, 375)
+                                    if max(rgb_im.getpixel((dx, dy))) < 100
+                                ]
+                                dark_pw = [
+                                    1 for dy in range(355, 400) for dx in range(335, 375)
+                                    if max(rgb_im.getpixel((dx, dy))) < 100
+                                ]
+                                if len(dark_top) > 150 and len(dark_pw) > 50:
+                                    is_choose_pw = True
+
+                        # 4. Zwischenmaske "Verify your identity" mit grauer Kachel "[123] Use a verification code" bei (507, 391)
+                        if not is_2fa and not is_pw_or_stay and not is_choose_pw:
                             p_tile = rgb_im.getpixel((507, 391))
                             if 190 <= p_tile[0] <= 245 and 190 <= p_tile[1] <= 245 and 190 <= p_tile[2] <= 245:
                                 dark_px = [
@@ -363,6 +379,16 @@ def _click_firefox_sso_if_needed(counters=None):
             if has_red_error:
                 logging.error("Microsoft-Fehlermeldung erkannt (z. B. MFA-Sperre 500121) — breche Login sofort ab!")
                 return "error"
+
+            if is_choose_pw:
+                if counters["choose_pw"] >= 1:
+                    logging.warning("Microsoft SSO: 'Use my password' bereits geklickt — breche ab.")
+                    return "error"
+                counters["choose_pw"] += 1
+                logging.info(f"Microsoft SSO: Waehle 'Use my password' ({t})")
+                pyautogui.click(450, 376)
+                time.sleep(2.0)
+                return True
 
             if is_verify_identity:
                 if counters["verify_tile"] >= 1:
@@ -411,17 +437,57 @@ def _click_firefox_sso_if_needed(counters=None):
     return False
 
 
-def relogin():
-    """Meldet Zoom einmalig per SSO (hslu) an (nur auf manuelle Anforderung, mit Schutz gegen MFA-Sperren)."""
+LOCKOUT_FILE = os.path.join(REC_PATH, ".mfa_lockout_until")
+LOCKOUT_HOURS = 6
+
+
+def _is_mfa_locked_out():
+    try:
+        if os.path.exists(LOCKOUT_FILE):
+            until = float(open(LOCKOUT_FILE, "r", encoding="utf-8").read().strip())
+            if time.time() < until:
+                return until
+    except Exception:
+        pass
+    return 0
+
+
+def _set_mfa_lockout(hours=LOCKOUT_HOURS):
+    try:
+        until = time.time() + hours * 3600
+        with open(LOCKOUT_FILE, "w", encoding="utf-8") as f:
+            f.write(f"{until:.0f}\n")
+        logging.error(f"MFA-Schutzsperre gesetzt fuer {hours}h (bis {datetime.fromtimestamp(until):%H:%M}) — keine automatischen Logins bis dahin.")
+    except Exception:
+        pass
+
+
+def _clear_mfa_lockout():
+    try:
+        if os.path.exists(LOCKOUT_FILE):
+            os.remove(LOCKOUT_FILE)
+    except Exception:
+        pass
+
+
+def relogin(manual=False):
+    """Meldet Zoom einmalig per SSO (hslu) an (mit Schutz gegen MFA-Sperren)."""
     global _last_signed_in, _misses, _last_relogin_try
     import pyautogui
     pyautogui.FAILSAFE = False
     _last_relogin_try = time.time()
 
+    if not manual:
+        until = _is_mfa_locked_out()
+        if until:
+            logging.warning(f"Ueberspringe automatischen SSO-Login (MFA-Schutzsperre aktiv bis {datetime.fromtimestamp(until):%H:%M})")
+            return False
+
     st = wait_zoom_ready(timeout=25)
     if st is True:
         _misses = 0
         _last_signed_in = True
+        _clear_mfa_lockout()
         save_status(True, idle=False)
         snapshot()
         logging.info("Zoom ist angemeldet")
@@ -456,18 +522,20 @@ def relogin():
         time.sleep(1.0)
         pyautogui.click(z2["x"] + 465, z2["y"] + 426)       # 'Continue'-Button
 
-        counters = {"verify_tile": 0, "totp": 0, "pw": 0, "handoff": 0}
-        for _ in range(25):
+        counters = {"choose_pw": 0, "verify_tile": 0, "totp": 0, "pw": 0, "handoff": 0}
+        for _ in range(30):
             time.sleep(1)
             if zoom_state() is True:
                 _misses = 0
                 _last_signed_in = True
+                _clear_mfa_lockout()
                 save_status(True, idle=False)
                 snapshot()
                 logging.info("Zoom ist angemeldet (SSO-Login erfolgreich)")
                 return True
             res = _click_firefox_sso_if_needed(counters)
             if res == "error":
+                _set_mfa_lockout(LOCKOUT_HOURS)
                 _clean_firefox_stale_tabs()
                 break
             if res is True:
@@ -527,10 +595,9 @@ def signout():
     return False
 
 
-def ensure_signed_in(reason="", allow_relogin=False):
+def ensure_signed_in(reason="", allow_relogin=False, manual=False):
     """Prueft, ob Zoom laeuft und angemeldet ist.
-    Automatischer SSO-Login ist deaktiviert (Schutz vor Microsoft-MFA-Sperre 500121)
-    und wird nur bei expliziter manueller Anforderung (allow_relogin=True) ausgefuehrt."""
+    Fuer automatische Aufrufe (manual=False) gilt die 6h-MFA-Schutzsperre und max. 1 Versuch."""
     global _last_signed_in, _misses, _manual_logout
     if allow_relogin:
         _manual_logout = False
@@ -538,6 +605,7 @@ def ensure_signed_in(reason="", allow_relogin=False):
     if st is True:
         _misses = 0
         _last_signed_in = True
+        _clear_mfa_lockout()
         save_status(True, idle=False)
         snapshot()
         logging.info(f"Zoom ist angemeldet{f' ({reason})' if reason else ''}")
@@ -548,10 +616,10 @@ def ensure_signed_in(reason="", allow_relogin=False):
         snapshot()
         logging.warning(
             f"Zoom ist NICHT angemeldet{f' ({reason})' if reason else ''} — "
-            "kein automatischer SSO-Login (Schutz vor MFA-Sperre; bitte bei Bedarf manuell anmelden)"
+            "kein automatischer SSO-Login (Schutz vor MFA-Sperre)"
         )
         return False
-    return relogin()
+    return relogin(manual=manual)
 
 
 def join_uri(meet_id, pw):
@@ -704,7 +772,7 @@ def process_pending_cmd(now):
         action = (cmd.get("action") or "").strip().lower()
         if action == "login":
             logging.info("Steuerbefehl erhalten: Zoom-Anmeldung pruefen / einloggen")
-            ok = ensure_signed_in(reason="Manuelle Anforderung", allow_relogin=True)
+            ok = ensure_signed_in(reason="Manuelle Anforderung", allow_relogin=True, manual=True)
             if ok and not next_window(now):
                 time.sleep(2)
                 stop_client()
@@ -833,11 +901,11 @@ def main():
                 continue
             key = (row["description"].strip(), start)
 
-            # 10 Minuten vor Vorlesung: Zoom starten & Login-Status einmalig pruefen (ohne automatisches Microsoft-SSO)
+            # 10 Minuten vor Vorlesung: Zoom starten & einmalig Login sicherstellen (max. 1 Versuch, 6h MFA-Schutzsperre)
             if start - timedelta(minutes=PRECHECK_MINUTES) <= now < start and key not in prechecked:
                 prechecked.add(key)
                 logging.info(f"Vorab-Check ({PRECHECK_MINUTES} Min. vor {row['description'].strip()}): pruefe Zoom-Status ...")
-                ensure_signed_in(reason=f"Vorab-Check {row['description'].strip()}", allow_relogin=False)
+                ensure_signed_in(reason=f"Vorab-Check {row['description'].strip()}", allow_relogin=True, manual=False)
 
             if start <= now < end - timedelta(minutes=1) and key not in done:
                 done.add(key)
