@@ -331,6 +331,7 @@ def _click_firefox_sso_if_needed(counters=None):
             snapshot()
             is_2fa = False
             is_pw_or_stay = False
+            btn_y = 406
             is_choose_pw = False
             is_verify_identity = False
             has_red_error = False
@@ -340,13 +341,31 @@ def _click_firefox_sso_if_needed(counters=None):
                     rgb_im = im.convert("RGB")
                     has_red_error = _has_ms_red_error(rgb_im)
                     if not has_red_error:
-                        # 1. 2FA Eingabe ("Enter code" mit blauem Verify-Button bei 616, 497)
-                        rgb_2fa = rgb_im.getpixel((616, 497))
-                        is_2fa = _is_ms_blue(rgb_2fa)
-
-                        # 2. Passwort ("Sign in") oder "Stay signed in?" (blauer Button bei 616, 406)
-                        rgb_pw = rgb_im.getpixel((616, 406))
-                        is_pw_or_stay = _is_ms_blue(rgb_pw)
+                        # Dynamisch den blauen Microsoft-Button bei x=616 im Bereich y=380..520 finden
+                        blue_ys = [y for y in range(380, 522, 2) if _is_ms_blue(rgb_im.getpixel((616, y)))]
+                        if blue_ys:
+                            # Nur zusammenhaengenden Button-Block nehmen (nicht blauen Link-Text)
+                            # Button ist mindestens ~20px hoch
+                            blocks = []
+                            cur = [blue_ys[0]]
+                            for y in blue_ys[1:]:
+                                if y - cur[-1] <= 6:
+                                    cur.append(y)
+                                else:
+                                    blocks.append(cur)
+                                    cur = [y]
+                            blocks.append(cur)
+                            btn_blocks = [b for b in blocks if (b[-1] - b[0]) >= 18]
+                            if btn_blocks:
+                                best = btn_blocks[-1]
+                                btn_y = (best[0] + best[-1]) // 2
+                                # Passwort-Feld ist von Firefox gelblich vorausgefuellt (255, 252, 200) bei (550, 320)
+                                p_autofill = rgb_im.getpixel((550, 320))
+                                has_pw_autofill = p_autofill[0] > 240 and p_autofill[1] > 235 and p_autofill[2] < 220
+                                if btn_y >= 480 and not has_pw_autofill:
+                                    is_2fa = True
+                                else:
+                                    is_pw_or_stay = True
 
                         # 3. Auswahl "Choose a way to sign in" (oben grau Passkey/PIN bei y=305, darunter "[...] Use my password" bei y=376)
                         if not is_2fa and not is_pw_or_stay:
@@ -415,7 +434,7 @@ def _click_firefox_sso_if_needed(counters=None):
                     pyautogui.press("backspace")
                     pyautogui.write(code, interval=0.08)
                     time.sleep(0.4)
-                    pyautogui.click(616, 497)
+                    pyautogui.click(616, btn_y)
                     time.sleep(3.0)
                     return True
                 else:
@@ -426,8 +445,8 @@ def _click_firefox_sso_if_needed(counters=None):
                 if counters["pw"] >= 2:
                     return False
                 counters["pw"] += 1
-                logging.info(f"Bestaetige Microsoft-SSO im Browser ({t})")
-                pyautogui.click(616, 406)
+                logging.info(f"Bestaetige Microsoft-SSO im Browser bei y={btn_y} ({t})")
+                pyautogui.click(616, btn_y)
                 time.sleep(0.4)
                 pyautogui.press("enter")
                 time.sleep(2.0)
